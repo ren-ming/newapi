@@ -4537,6 +4537,14 @@
     "Stage": "平台阶段",
     "Started at": "开始时间",
     "Last activity": "最后活动",
-    "One submission runs five automated steps": "一次提交将自动执行五个步骤：提交 → 出号 → 匹配 → 写入渠道 → 测试启用"
+    "One submission runs five automated steps": "一次提交将自动执行五个步骤：提交 → 出号 → 匹配 → 写入渠道 → 测试启用",
+    "Add row": "新增",
+    "Remove row": "删除该行",
+    "Ready to submit: {{count}}": "待提交：{{count}} 条",
+    "Submitted {{count}} accounts": "已提交 {{count}} 条账号",
+    "Add at least one account": "请至少填写一条账号",
+    "Select a target channel": "请选择目标渠道",
+    "Select a channel for the filled rows": "已填写的行请选择目标渠道",
+    "Duplicate channel selection": "存在重复的目标渠道：同一渠道只能填一条，否则凭据会互相覆盖"
   }
 }

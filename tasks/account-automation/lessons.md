@@ -100,4 +100,21 @@ NEWAPI_USER_ID=... AUTOMATION_ADMIN_TOKEN=... go run ./cmd/account-automation
 2. **协议兜底放在构造器，不放调用方**：修复在 `buildTestRequest` 的 `EndpointTypeOpenAIResponse` 分支做 `isStream || channel.Type == ChannelTypeCodex`，而不是改自动化入口传 `true`——`testAllChannels` 自动测试等其他入口同样受益，不会各自漏传。
 3. **测试成功 ≠ 渠道启用**：`TestChannel` 成功只把 Job 置 `succeeded`，不写 `channel.Status`；disabled 渠道测试成功后保持 disabled。用回归测试固化该语义，防止未来有人"顺手"加自动启用。
 4. **同文件多处相同代码必须带分支上下文做 Edit**：`Stream: lo.ToPtr(isStream)` 在 channel-test.go 出现 4 次（Responses 分支、codex 模型名兜底、两个 chat 分支），裸串替换会命中多处失败；用 `case constant.EndpointTypeOpenAIResponse` 整段做锚点。
+5. **测试通过后自动启用渠道（2026-08-21 按用户要求改为启用）**：`TestChannel` 成功且渠道非 enabled 时置 `ChannelStatusEnabled`，必须复用 UpdateChannel 的落库三步（`channel.Update()` → `model.InitChannelCache()` → `service.ResetProxyClientCache()`），否则 relay 层仍不路由该渠道；启用失败错误类 `newapi_channel_enable_failed`，orchestrator 侧 TestChannel 错误改用 `errorClass` 提取（原来硬编码 `channel_test_failed` 会吞掉启用失败的真实类名）。
 
+
+## 链路可视化 + 错误中文化（2026-08-21，commit def28a7）
+
+1. **步骤推导是纯函数**：`steps.ts` 只做 status → 5 步状态（done/active/error/pending）映射，无时间戳、无后端改动；`deriveSteps` 可单测、可复用（MiniStepper/DetailStepper 共用）。
+2. **失败步骤由 status 定位**：`ERROR_STEP_BY_STATUS` 按终态 status 指到出错步骤；错误解释文案按 `error_class` 从 `ERROR_MESSAGE_KEYS` 取，未知类回退原始类名——永不隐藏失败。
+3. **表格行展开用 Fragment key**：`jobs.map` 返回两个 `<tr>`（主行+详情行）必须 `<Fragment key={job.id}>` 包裹，`<>...</>` 无法加 key。
+4. **本地 Node 25 工具链不可用时的验证替代**：tsc/rsbuild 均挂起时，用 `oven/bun:1` 容器 tar 管道拷源码（--exclude=node_modules）+ 容器内干净 `bun install` + `bun x tsc -b`；注意管道后 `$?` 是 tail 的退出码，须显式重定向日志再取码。Docker Desktop virtiofs 挂载宿主 bun 硬链接 node_modules 会报 TS6053。
+5. **镜像验证 = grep 嵌入二进制**：前端经 go:embed 打进 `/new-api` 二进制，最终镜像里没有 dist 目录；验证特征串直接 `grep -c 'feature string' /new-api`，线上验证 grep 服务出的 `/static/js/index.*.js`。
+6. **zh.json 尾部追加保持最小 diff**：44 个 key 用 OrderedDict 脚本追加，diff 仅新增行，无整文件重排。
+
+## crypto.randomUUID 500 事故（2026-08-21，123498d 修复）
+
+1. **`crypto.randomUUID()` 只在安全上下文可用**（HTTPS/localhost）；站点走 HTTP 时该函数 undefined，首屏 `useState` 初始化即 TypeError，整页 500。tsc 查不出——DOM 类型定义里它存在，运行时按上下文裁剪。
+2. **先例检查是最好的防坑手段**：事后 grep 发现全库 0 处 randomUUID、既有代码全用 `Math.random().toString(36)`——引入新 API 前先看项目怎么做的。
+3. **行 ID 只要 React 寻址唯一性**，非安全敏感，`row-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,10)}` 足够。
+4. **grep -c 计数为 0 时退出码为 1**：验证"新 bundle 不含旧特征串"这类反向断言时，别把 exit 1 误读为部署失败。

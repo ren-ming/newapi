@@ -261,6 +261,9 @@ export function AccountAutomationSubmitCard({
                     issue && 'border-destructive focus-visible:ring-destructive'
                   )}
                 >
+                  <NativeSelectOption value=''>
+                    {t('Select a target channel')}
+                  </NativeSelectOption>
                   {channels.length === 0 ? (
                     <NativeSelectOption value=''>
                       {t('No Codex channels')}
