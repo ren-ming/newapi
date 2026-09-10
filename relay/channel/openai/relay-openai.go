@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -103,6 +104,28 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	return helper.ObjectData(c, lastStreamResponse)
 }
 
+// parseUpstreamStreamError 检测上游流内 top-level error 载荷(如第三方中转的
+// {"error":{"message":"..."}} SSE 行)。正常 chunk(含 choices)不会被误判。
+func parseUpstreamStreamError(data string) *types.OpenAIError {
+	if !strings.Contains(data, `"error"`) {
+		return nil
+	}
+	var payload struct {
+		Error   *types.OpenAIError `json:"error"`
+		Choices []json.RawMessage  `json:"choices"`
+	}
+	if err := common.UnmarshalJsonStr(data, &payload); err != nil {
+		return nil
+	}
+	if len(payload.Choices) > 0 {
+		return nil
+	}
+	if payload.Error == nil || (payload.Error.Message == "" && payload.Error.Type == "") {
+		return nil
+	}
+	return payload.Error
+}
+
 func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		logger.LogError(c, "invalid response or response body")
@@ -126,7 +149,26 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	// 检查是否为音频模型
 	isAudioModel := strings.Contains(strings.ToLower(model), "audio")
 
+	var upstreamStreamErr *types.NewAPIError
+	var hasSubstantiveOutput bool
+
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		// 上游流内 error 载荷(第三方中转失败时会把 {"error":{...}} 行写进 SSE 流):
+		// 尚无实质输出时转为可重试错误,避免透传后客户端只看到空消息
+		if e := parseUpstreamStreamError(data); e != nil {
+			if !hasSubstantiveOutput {
+				upstreamStreamErr = types.WithOpenAIError(*e, http.StatusBadGateway)
+				logger.LogError(c, fmt.Sprintf("upstream stream error payload (will retry): %s", e.Message))
+				sr.Stop(upstreamStreamErr)
+			} else {
+				// 已输出部分内容,无法安全重试,记录后透传收尾
+				logger.LogError(c, fmt.Sprintf("upstream stream error payload after partial output: %s", e.Message))
+			}
+			return
+		}
+		if strings.Contains(data, `"content":"`) || strings.Contains(data, `"reasoning_content":"`) || strings.Contains(data, `"tool_calls":`) {
+			hasSubstantiveOutput = true
+		}
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog("error handling stream format: " + err.Error())
@@ -143,6 +185,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			streamItems = append(streamItems, data)
 		}
 	})
+
+	if upstreamStreamErr != nil {
+		return nil, upstreamStreamErr
+	}
 
 	// 对音频模型，从倒数第二个stream data中提取usage信息
 	if isAudioModel && secondLastStreamData != "" {
@@ -183,6 +229,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
+	}
+
+	// 空输出防护:整个流无任何文本/工具调用且上游未上报 completion(第三方中转空响应):
+	// 返回可重试错误,而非把空流当成功送达客户端。音频模型 chunk 无文本字段,排除。
+	if !isAudioModel && responseTextBuilder.Len() == 0 && toolCount == 0 && usage.CompletionTokens == 0 {
+		logger.LogError(c, fmt.Sprintf("upstream returned empty stream (model=%s, items=%d), will retry", model, len(streamItems)))
+		return nil, types.NewOpenAIError(
+			fmt.Errorf("upstream returned empty stream output (model=%s)", model),
+			types.ErrorCodeBadResponse, http.StatusBadGateway)
 	}
 
 	applyUsagePostProcessing(info, usage, common.StringToByteSlice(lastStreamData))
