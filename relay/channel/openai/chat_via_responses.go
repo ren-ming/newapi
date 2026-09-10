@@ -473,6 +473,48 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				}
 			}
 
+			// 空输出回补：上游中途不发 output_text.delta、仅在 completed 携带完整 Output 时，
+			// 从最终 payload 回补文本，避免客户端收到空消息
+			if outputText.Len() == 0 && streamResp.Response != nil {
+				if text := service.ExtractOutputTextFromResponses(streamResp.Response); text != "" {
+					outputText.WriteString(text)
+					usageText.WriteString(text)
+					if !sendStartIfNeeded() {
+						sr.Stop(streamErr)
+						return
+					}
+					chunk := &dto.ChatCompletionsStreamResponse{
+						Id:      responseId,
+						Object:  "chat.completion.chunk",
+						Created: createAt,
+						Model:   model,
+						Choices: []dto.ChatCompletionsStreamResponseChoice{
+							{
+								Index: 0,
+								Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+									Content: &text,
+								},
+							},
+						},
+					}
+					if !sendChatChunk(chunk) {
+						sr.Stop(streamErr)
+						return
+					}
+				}
+			}
+
+			// 回补后仍完全无输出且未向客户端发送任何数据：返回错误而非静默空消息，
+			// 触发上层换渠道重试，让客户端有机会拿到正常响应
+			if outputText.Len() == 0 && usageText.Len() == 0 && !sentStart {
+				streamErr = types.NewOpenAIError(
+					fmt.Errorf("upstream completed with empty output (model=%s, prompt_tokens=%d)", model, usage.PromptTokens),
+					types.ErrorCodeBadResponse, http.StatusBadGateway)
+				logger.LogError(c, "responses stream completed with empty output, will retry: "+streamErr.Error())
+				sr.Stop(streamErr)
+				return
+			}
+
 			if !sendStartIfNeeded() {
 				sr.Stop(streamErr)
 				return
@@ -527,9 +569,12 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	if !sentStart {
-		if !sendChatChunk(helper.GenerateStartEmptyResponse(responseId, createAt, model, nil)) {
-			return nil, streamErr
-		}
+		// 走到这里说明流异常结束(EOF/超时/中断)且未向客户端发送任何数据，
+		// 返回错误触发上层重试，而非补发空 start/stop 造成"消息不显示"
+		logger.LogError(c, fmt.Sprintf("responses stream ended before any output was sent (%s), will retry", info.StreamStatus.Summary()))
+		return nil, types.NewOpenAIError(
+			fmt.Errorf("upstream stream ended before any output (%s)", info.StreamStatus.EndReason),
+			types.ErrorCodeBadResponse, http.StatusBadGateway)
 	}
 	if !sentStop {
 		if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil {
