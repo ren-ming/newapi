@@ -14,6 +14,14 @@ web/classic/dist
 *.swp
 *.swo
 
+# AI coding tool state (local indexes, ~1GB; never build inputs)
+.codegraph
+.claude
+.cursor
+.gstack
+.omc
+**/.omc
+
 # OS
 .DS_Store
 Thumbs.db
@@ -24,6 +32,8 @@ Thumbs.db
 *.so
 *.dylib
 new-api
+*.tar
+*.tar.gz
 
 # Docker
 docker-compose*.yml
