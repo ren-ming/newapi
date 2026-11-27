@@ -232,10 +232,17 @@ func buildClaudeUsageFromOpenAIUsage(oaiUsage *dto.Usage) *dto.ClaudeUsage {
 		oaiUsage.ClaudeCacheCreation5mTokens,
 		oaiUsage.ClaudeCacheCreation1hTokens,
 	)
+	cacheCreationTokens := cacheCreation5m + cacheCreation1h
+	inputTokens := oaiUsage.PromptTokens
+	if oaiUsage.UsageSemantic != "anthropic" {
+		// OpenAI prompt_tokens includes cache reads and writes; Anthropic
+		// input_tokens excludes both because clients add them separately.
+		inputTokens = max(0, inputTokens-oaiUsage.PromptTokensDetails.CachedTokens-cacheCreationTokens)
+	}
 	usage := &dto.ClaudeUsage{
-		InputTokens:              oaiUsage.PromptTokens,
+		InputTokens:              inputTokens,
 		OutputTokens:             oaiUsage.CompletionTokens,
-		CacheCreationInputTokens: oaiUsage.PromptTokensDetails.CachedCreationTokens,
+		CacheCreationInputTokens: cacheCreationTokens,
 		CacheReadInputTokens:     oaiUsage.PromptTokensDetails.CachedTokens,
 	}
 	if cacheCreation5m > 0 || cacheCreation1h > 0 {
