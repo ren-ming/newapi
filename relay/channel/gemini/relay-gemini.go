@@ -1170,7 +1170,6 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 			},
 		}
 		var texts []string
-		isTools := false
 		isThought := false
 		if candidate.FinishReason != nil {
 			// Map Gemini FinishReason to OpenAI finish_reason
@@ -1211,7 +1210,6 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 					texts = append(texts, imgText)
 				}
 			} else if part.FunctionCall != nil {
-				isTools = true
 				if call := getResponseToolCall(&part); call != nil {
 					call.SetIndex(len(choice.Delta.ToolCalls))
 					choice.Delta.ToolCalls = append(choice.Delta.ToolCalls, *call)
@@ -1237,9 +1235,9 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 		} else {
 			choice.Delta.SetContentString(strings.Join(texts, "\n"))
 		}
-		if isTools {
-			choice.FinishReason = &constant.FinishReasonToolCalls
-		}
+		// finish_reason belongs to the trailing stop chunk: a tool call that shares its
+		// chunk with finish_reason is dropped by Claude-format converters that defer
+		// closing until usage arrives.
 		choices = append(choices, choice)
 	}
 
@@ -1364,34 +1362,16 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 
 		logger.LogDebug(c, fmt.Sprintf("info.SendResponseCount = %d", info.SendResponseCount))
 		if info.SendResponseCount == 0 {
-			// send first response
+			// send first response. Tool calls stay in the real chunk below: stubs here put
+			// every tool call in the first chunk, which Claude-format output only half emits.
 			emptyResponse := helper.GenerateStartEmptyResponse(id, createAt, info.UpstreamModelName, nil)
-			if response.IsToolCall() {
-				if len(emptyResponse.Choices) > 0 && len(response.Choices) > 0 {
-					toolCalls := response.Choices[0].Delta.ToolCalls
-					copiedToolCalls := make([]dto.ToolCallResponse, len(toolCalls))
-					for idx := range toolCalls {
-						copiedToolCalls[idx] = toolCalls[idx]
-						copiedToolCalls[idx].Function.Arguments = ""
-					}
-					emptyResponse.Choices[0].Delta.ToolCalls = copiedToolCalls
-				}
-				finishReason = constant.FinishReasonToolCalls
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
-
-				response.ClearToolCalls()
-				if response.IsFinished() {
-					response.Choices[0].FinishReason = nil
-				}
-			} else {
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
+			err := handleStream(c, info, emptyResponse)
+			if err != nil {
+				logger.LogError(c, err.Error())
 			}
+		}
+		if response.IsToolCall() {
+			finishReason = constant.FinishReasonToolCalls
 		}
 
 		err := handleStream(c, info, response)
